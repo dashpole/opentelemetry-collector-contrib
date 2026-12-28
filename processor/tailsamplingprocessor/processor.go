@@ -11,7 +11,6 @@ import (
 	"math"
 	"runtime"
 	"slices"
-	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/collector/component"
@@ -97,7 +96,7 @@ type tailSamplingSpanProcessor struct {
 
 	// tracesOnMemory is shared across all shards of the same processor; see
 	// shardShared for the rationale.
-	tracesOnMemory *atomic.Int64
+	tracesOnMemory *tracesOnMemoryCounter
 
 	sampledHooks    []DecisionHook
 	nonSampledHooks []DecisionHook

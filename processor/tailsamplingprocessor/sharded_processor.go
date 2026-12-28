@@ -8,7 +8,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"slices"
-	"sync/atomic"
 
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer"
@@ -40,7 +39,7 @@ type shardShared struct {
 	// tracesOnMemory counts the traces held in memory across all shards so
 	// the traces_on_memory gauge reports the processor-wide total instead of
 	// per-shard values overwriting each other on the same time series.
-	tracesOnMemory *atomic.Int64
+	tracesOnMemory *tracesOnMemoryCounter
 }
 
 func newShardedTracesProcessor(ctx context.Context, set processor.Settings, nextConsumer consumer.Traces, cfg Config) (*shardedProcessor, error) {
@@ -65,7 +64,7 @@ func newShardedTracesProcessor(ctx context.Context, set processor.Settings, next
 	shared := shardShared{
 		telemetry:      telemetry,
 		tracer:         metadata.Tracer(set.TelemetrySettings),
-		tracesOnMemory: new(atomic.Int64),
+		tracesOnMemory: new(tracesOnMemoryCounter),
 	}
 
 	shards := make([]*tailSamplingSpanProcessor, numShards)
