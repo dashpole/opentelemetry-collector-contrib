@@ -6,6 +6,8 @@ package metrics // import "github.com/open-telemetry/opentelemetry-collector-con
 import (
 	"maps"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -36,10 +38,18 @@ type explicitHistogramMetrics struct {
 	metrics          map[Key]*explicitHistogram
 	zeroed           map[Key]*explicitHistogram
 	pending          map[Key]*explicitHistogram
+	index            sync.Map
+	createMu         sync.Mutex
+	overflow         atomic.Bool
+	trackLastSeen    bool
 	bounds           []float64
 	zeroBuckets      []uint64
 	maxExemplarCount int
 	cardinalityLimit int
+}
+
+func (m *explicitHistogramMetrics) SetTrackLastSeen(v bool) {
+	m.trackLastSeen = v
 }
 
 type exponentialHistogramMetrics struct {
@@ -54,10 +64,11 @@ type exponentialHistogramMetrics struct {
 type explicitHistogram struct {
 	attributes pcommon.Map
 	exemplars  pmetric.ExemplarSlice
+	exMu       sync.Mutex
 
-	bucketCounts []uint64
-	count        uint64
-	sum          float64
+	bucketCounts []metricUint64Counter
+	count        metricUint64Counter
+	sum          metricFloat64Counter
 
 	bounds []float64
 
@@ -65,6 +76,7 @@ type explicitHistogram struct {
 
 	startTimestamp pcommon.Timestamp
 	lastSeen       time.Time
+	lastSeenNano   atomic.Int64
 }
 
 type exponentialHistogram struct {
@@ -120,6 +132,58 @@ func (m *explicitHistogramMetrics) get(key Key) (*explicitHistogram, bool) {
 }
 
 func (m *explicitHistogramMetrics) GetOrCreate(key Key, attributesFun BuildAttributesFun, startTimestamp pcommon.Timestamp, lastSeen time.Time) (Histogram, bool) {
+	if !concurrentMetricsMode {
+		limitReached := false
+		h, ok := m.get(key)
+		if !ok {
+			var attributes pcommon.Map
+			if m.IsCardinalityLimitReached() {
+				limitReached = true
+				key = overflowKey
+
+				// check if overflowKey already exists
+				h, ok = m.get(key)
+				if ok {
+					return h, limitReached
+				}
+
+				attributes = pcommon.NewMap()
+				attributes.PutBool(overflowKey, true)
+			} else {
+				attributes = attributesFun()
+			}
+
+			h = &explicitHistogram{
+				attributes:       attributes,
+				exemplars:        pmetric.NewExemplarSlice(),
+				bounds:           m.bounds,
+				bucketCounts:     make([]metricUint64Counter, len(m.bounds)+1),
+				maxExemplarCount: m.maxExemplarCount,
+				startTimestamp:   startTimestamp,
+				lastSeen:         lastSeen,
+			}
+			m.pending[key] = h
+		}
+		h.lastSeen = lastSeen
+		return h, limitReached
+	}
+
+	if v, ok := m.index.Load(key); ok {
+		h := v.(*explicitHistogram)
+		if m.trackLastSeen {
+			h.lastSeenNano.Store(lastSeen.UnixNano())
+		}
+		return h, false
+	}
+	if m.cardinalityLimit > 0 && m.overflow.Load() {
+		if v, ok := m.index.Load(Key(overflowKey)); ok {
+			return v.(*explicitHistogram), true
+		}
+	}
+
+	m.createMu.Lock()
+	defer m.createMu.Unlock()
+
 	limitReached := false
 	h, ok := m.get(key)
 	if !ok {
@@ -127,10 +191,11 @@ func (m *explicitHistogramMetrics) GetOrCreate(key Key, attributesFun BuildAttri
 		if m.IsCardinalityLimitReached() {
 			limitReached = true
 			key = overflowKey
+			m.overflow.Store(true)
 
-			// check if overflowKey already exists
 			h, ok = m.get(key)
 			if ok {
+				m.index.Store(key, h)
 				return h, limitReached
 			}
 
@@ -144,14 +209,17 @@ func (m *explicitHistogramMetrics) GetOrCreate(key Key, attributesFun BuildAttri
 			attributes:       attributes,
 			exemplars:        pmetric.NewExemplarSlice(),
 			bounds:           m.bounds,
-			bucketCounts:     make([]uint64, len(m.bounds)+1),
+			bucketCounts:     make([]metricUint64Counter, len(m.bounds)+1),
 			maxExemplarCount: m.maxExemplarCount,
 			startTimestamp:   startTimestamp,
 			lastSeen:         lastSeen,
 		}
 		m.pending[key] = h
 	}
-	h.lastSeen = lastSeen
+	m.index.Store(key, h)
+	if m.trackLastSeen {
+		h.lastSeenNano.Store(lastSeen.UnixNano())
+	}
 	return h, limitReached
 }
 
@@ -180,9 +248,13 @@ func (m *explicitHistogramMetrics) BuildMetrics(
 		dp.SetStartTimestamp(startTimestamp)
 		dp.SetTimestamp(timestamp)
 		dp.ExplicitBounds().FromRaw(h.bounds)
-		dp.BucketCounts().FromRaw(h.bucketCounts)
-		dp.SetCount(h.count)
-		dp.SetSum(h.sum)
+		bc := dp.BucketCounts()
+		bc.EnsureCapacity(len(h.bucketCounts))
+		for i := range h.bucketCounts {
+			bc.Append(h.bucketCounts[i].Load())
+		}
+		dp.SetCount(h.count.Load())
+		dp.SetSum(h.sum.Load())
 		for i := 0; i < h.exemplars.Len(); i++ {
 			h.exemplars.At(i).SetTimestamp(timestamp)
 		}
@@ -214,9 +286,21 @@ func (m *explicitHistogramMetrics) ExpireSeries(expiration time.Duration, now ti
 		return
 	}
 	for k, h := range m.metrics {
-		if now.Sub(h.lastSeen) >= expiration {
-			delete(m.metrics, k)
+		ls := h.lastSeen
+		if concurrentMetricsMode {
+			if ns := h.lastSeenNano.Load(); ns != 0 {
+				ls = time.Unix(0, ns)
+			}
 		}
+		if now.Sub(ls) >= expiration {
+			delete(m.metrics, k)
+			if concurrentMetricsMode {
+				m.index.Delete(k)
+			}
+		}
+	}
+	if concurrentMetricsMode {
+		m.overflow.Store(m.IsCardinalityLimitReached())
 	}
 }
 
@@ -368,24 +452,28 @@ func (m *exponentialHistogramMetrics) ExpireSeries(expiration time.Duration, now
 }
 
 func (h *explicitHistogram) Observe(value float64) {
-	h.sum += value
-	h.count++
+	h.sum.Add(value)
+	h.count.Add(1)
 
 	// Binary search to find the value bucket index.
 	index := sort.SearchFloat64s(h.bounds, value)
-	h.bucketCounts[index]++
+	h.bucketCounts[index].Add(1)
 }
 
 func (h *explicitHistogram) ObserveN(value float64, n uint64) {
-	h.sum += value * float64(n)
-	h.count += n
+	h.sum.Add(value * float64(n))
+	h.count.Add(n)
 
 	// Binary search to find the value bucket index.
 	index := sort.SearchFloat64s(h.bounds, value)
-	h.bucketCounts[index] += n
+	h.bucketCounts[index].Add(n)
 }
 
 func (h *explicitHistogram) AddExemplar(traceID pcommon.TraceID, spanID pcommon.SpanID, value float64) {
+	if concurrentMetricsMode {
+		h.exMu.Lock()
+		defer h.exMu.Unlock()
+	}
 	if h.exemplars.Len() >= h.maxExemplarCount {
 		return
 	}
@@ -415,17 +503,19 @@ func (h *exponentialHistogram) AddExemplar(traceID pcommon.TraceID, spanID pcomm
 
 type Sum struct {
 	attributes pcommon.Map
-	count      uint64
+	count      metricUint64Counter
 
 	exemplars        pmetric.ExemplarSlice
+	exMu             sync.Mutex
 	maxExemplarCount int
 
 	startTimestamp pcommon.Timestamp
 	lastSeen       time.Time
+	lastSeenNano   atomic.Int64
 }
 
 func (s *Sum) Add(value uint64) {
-	s.count += value
+	s.count.Add(value)
 }
 
 func NewSumMetrics(maxExemplarCount, cardinalityLimit int) *SumMetrics {
@@ -442,8 +532,16 @@ type SumMetrics struct {
 	metrics          map[Key]*Sum
 	zeroed           map[Key]*Sum
 	pending          map[Key]*Sum
+	index            sync.Map
+	createMu         sync.Mutex
+	overflow         atomic.Bool
+	trackLastSeen    bool
 	maxExemplarCount int
 	cardinalityLimit int
+}
+
+func (m *SumMetrics) SetTrackLastSeen(v bool) {
+	m.trackLastSeen = v
 }
 
 func (m *SumMetrics) IsCardinalityLimitReached() bool {
@@ -462,6 +560,58 @@ func (m *SumMetrics) get(key Key) (*Sum, bool) {
 }
 
 func (m *SumMetrics) GetOrCreate(key Key, attributesFun BuildAttributesFun, startTimestamp pcommon.Timestamp, lastSeen time.Time) (*Sum, bool) {
+	if !concurrentMetricsMode {
+		limitReached := false
+		s, ok := m.get(key)
+		if !ok {
+			var attributes pcommon.Map
+			// check when new key coming
+			if m.IsCardinalityLimitReached() {
+				limitReached = true
+				key = overflowKey
+
+				// check if overflowKey already exists
+				s, ok = m.get(key)
+				if ok {
+					return s, limitReached
+				}
+
+				attributes = pcommon.NewMap()
+				attributes.PutBool(overflowKey, true)
+			} else {
+				attributes = attributesFun()
+			}
+
+			s = &Sum{
+				attributes:       attributes,
+				exemplars:        pmetric.NewExemplarSlice(),
+				maxExemplarCount: m.maxExemplarCount,
+				startTimestamp:   startTimestamp,
+				lastSeen:         lastSeen,
+			}
+			m.pending[key] = s
+		}
+		s.lastSeen = lastSeen
+
+		return s, limitReached
+	}
+
+	if v, ok := m.index.Load(key); ok {
+		s := v.(*Sum)
+		if m.trackLastSeen {
+			s.lastSeenNano.Store(lastSeen.UnixNano())
+		}
+		return s, false
+	}
+	if m.cardinalityLimit > 0 && m.overflow.Load() {
+		if v, ok := m.index.Load(Key(overflowKey)); ok {
+			return v.(*Sum), true
+		}
+	}
+
+	m.createMu.Lock()
+	defer m.createMu.Unlock()
+
 	limitReached := false
 	s, ok := m.get(key)
 	if !ok {
@@ -470,10 +620,12 @@ func (m *SumMetrics) GetOrCreate(key Key, attributesFun BuildAttributesFun, star
 		if m.IsCardinalityLimitReached() {
 			limitReached = true
 			key = overflowKey
+			m.overflow.Store(true)
 
 			// check if overflowKey already exists
 			s, ok = m.get(key)
 			if ok {
+				m.index.Store(key, s)
 				return s, limitReached
 			}
 
@@ -492,12 +644,19 @@ func (m *SumMetrics) GetOrCreate(key Key, attributesFun BuildAttributesFun, star
 		}
 		m.pending[key] = s
 	}
-	s.lastSeen = lastSeen
+	m.index.Store(key, s)
+	if m.trackLastSeen {
+		s.lastSeenNano.Store(lastSeen.UnixNano())
+	}
 
 	return s, limitReached
 }
 
 func (s *Sum) AddExemplar(traceID pcommon.TraceID, spanID pcommon.SpanID, value float64) {
+	if concurrentMetricsMode {
+		s.exMu.Lock()
+		defer s.exMu.Unlock()
+	}
 	if s.exemplars.Len() >= s.maxExemplarCount {
 		return
 	}
@@ -533,7 +692,7 @@ func (m *SumMetrics) BuildMetrics(
 		startTimeStamp := startTimeStampGenerator(k, s.startTimestamp)
 		dp.SetStartTimestamp(startTimeStamp)
 		dp.SetTimestamp(timestamp)
-		dp.SetIntValue(int64(s.count))
+		dp.SetIntValue(int64(s.count.Load()))
 		for i := 0; i < s.exemplars.Len(); i++ {
 			s.exemplars.At(i).SetTimestamp(timestamp)
 		}
@@ -562,8 +721,20 @@ func (m *SumMetrics) ExpireSeries(expiration time.Duration, now time.Time) {
 		return
 	}
 	for k, s := range m.metrics {
-		if now.Sub(s.lastSeen) >= expiration {
-			delete(m.metrics, k)
+		ls := s.lastSeen
+		if concurrentMetricsMode {
+			if ns := s.lastSeenNano.Load(); ns != 0 {
+				ls = time.Unix(0, ns)
+			}
 		}
+		if now.Sub(ls) >= expiration {
+			delete(m.metrics, k)
+			if concurrentMetricsMode {
+				m.index.Delete(k)
+			}
+		}
+	}
+	if concurrentMetricsMode {
+		m.overflow.Store(m.IsCardinalityLimitReached())
 	}
 }

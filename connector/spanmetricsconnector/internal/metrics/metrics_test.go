@@ -108,28 +108,49 @@ func TestConnector_ExpoHistToExponentialDataPoint(t *testing.T) {
 	}
 }
 
+func newTestSum(count uint64) *Sum {
+	s := &Sum{}
+	if count > 0 {
+		s.Add(count)
+	}
+	return s
+}
+
+func newTestSumWithAttrs(count uint64, k, v string) *Sum {
+	m := pcommon.NewMap()
+	m.PutStr(k, v)
+	s := &Sum{
+		attributes: m,
+		exemplars:  pmetric.NewExemplarSlice(),
+	}
+	if count > 0 {
+		s.Add(count)
+	}
+	return s
+}
+
 func TestSum_AddExemplar(t *testing.T) {
 	maxCount := 3
 	tests := []struct {
 		name  string
-		input Sum
+		input *Sum
 		want  int
 	}{
 		{
 			name:  "Sum Metric - set maxExemplarCount zero",
-			input: Sum{exemplars: pmetric.NewExemplarSlice(), maxExemplarCount: 0},
+			input: &Sum{exemplars: pmetric.NewExemplarSlice(), maxExemplarCount: 0},
 			want:  0,
 		},
 		{
 			name: "Sum Metric - With exemplars length less than configured max count",
-			input: func() Sum {
+			input: func() *Sum {
 				exs := pmetric.NewExemplarSlice()
 
 				e1 := exs.AppendEmpty()
 				e1.SetTimestamp(1)
 				e1.SetDoubleValue(1)
 
-				return Sum{
+				return &Sum{
 					exemplars:        exs,
 					maxExemplarCount: maxCount,
 				}
@@ -138,7 +159,7 @@ func TestSum_AddExemplar(t *testing.T) {
 		},
 		{
 			name: "Sum Metric - With exemplars length equal to configured max count",
-			input: func() Sum {
+			input: func() *Sum {
 				exs := pmetric.NewExemplarSlice()
 
 				e1 := exs.AppendEmpty()
@@ -153,7 +174,7 @@ func TestSum_AddExemplar(t *testing.T) {
 				e3.SetTimestamp(3)
 				e3.SetDoubleValue(3)
 
-				return Sum{
+				return &Sum{
 					exemplars:        exs,
 					maxExemplarCount: maxCount,
 				}
@@ -173,24 +194,24 @@ func TestExplicitHistogram_AddExemplar(t *testing.T) {
 	maxCount := 3
 	tests := []struct {
 		name  string
-		input explicitHistogram
+		input *explicitHistogram
 		want  int
 	}{
 		{
 			name:  "Explicit Histogram - set maxExemplarCount zero",
-			input: explicitHistogram{exemplars: pmetric.NewExemplarSlice(), maxExemplarCount: 0},
+			input: &explicitHistogram{exemplars: pmetric.NewExemplarSlice(), maxExemplarCount: 0},
 			want:  0,
 		},
 		{
 			name: "Explicit Histogram - With exemplars length less than configured max count",
-			input: func() explicitHistogram {
+			input: func() *explicitHistogram {
 				exs := pmetric.NewExemplarSlice()
 
 				e1 := exs.AppendEmpty()
 				e1.SetTimestamp(1)
 				e1.SetDoubleValue(1)
 
-				return explicitHistogram{
+				return &explicitHistogram{
 					exemplars:        exs,
 					maxExemplarCount: maxCount,
 				}
@@ -199,7 +220,7 @@ func TestExplicitHistogram_AddExemplar(t *testing.T) {
 		},
 		{
 			name: "Explicit Histogram - With exemplars length equal to configured max count",
-			input: func() explicitHistogram {
+			input: func() *explicitHistogram {
 				exs := pmetric.NewExemplarSlice()
 
 				e1 := exs.AppendEmpty()
@@ -214,7 +235,7 @@ func TestExplicitHistogram_AddExemplar(t *testing.T) {
 				e3.SetTimestamp(3)
 				e3.SetDoubleValue(3)
 
-				return explicitHistogram{
+				return &explicitHistogram{
 					exemplars:        exs,
 					maxExemplarCount: maxCount,
 				}
@@ -294,25 +315,25 @@ func TestExponentialHistogram_AddExemplar(t *testing.T) {
 func TestSum_Add(t *testing.T) {
 	tests := []struct {
 		name     string
-		sum      Sum
+		sum      *Sum
 		value    uint64
 		expected uint64
 	}{
 		{
 			name:     "Add zero to empty sum",
-			sum:      Sum{count: 0},
+			sum:      newTestSum(0),
 			value:    0,
 			expected: 0,
 		},
 		{
 			name:     "Add positive value to empty sum",
-			sum:      Sum{count: 0},
+			sum:      newTestSum(0),
 			value:    5,
 			expected: 5,
 		},
 		{
 			name:     "Add value to existing sum",
-			sum:      Sum{count: 10},
+			sum:      newTestSum(10),
 			value:    5,
 			expected: 15,
 		},
@@ -321,7 +342,7 @@ func TestSum_Add(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.sum.Add(tt.value)
-			assert.Equal(t, tt.expected, tt.sum.count)
+			assert.Equal(t, tt.expected, tt.sum.count.Load())
 		})
 	}
 }
@@ -409,7 +430,7 @@ func TestSumMetrics_GetOrCreate(t *testing.T) {
 		{
 			name: "Get existing sum",
 			metrics: map[Key]*Sum{
-				"existing-key": {count: 5},
+				"existing-key": newTestSum(5),
 			},
 			key:                "existing-key",
 			attributes:         pcommon.NewMap(),
@@ -421,7 +442,7 @@ func TestSumMetrics_GetOrCreate(t *testing.T) {
 			name:    "Get existing sum that has not been flushed yet",
 			metrics: make(map[Key]*Sum),
 			pending: map[Key]*Sum{
-				"existing-key": {count: 5},
+				"existing-key": newTestSum(5),
 			},
 			key:                "existing-key",
 			attributes:         pcommon.NewMap(),
@@ -433,7 +454,7 @@ func TestSumMetrics_GetOrCreate(t *testing.T) {
 			name:    "Get existing sum that has only reported zero so far",
 			metrics: make(map[Key]*Sum),
 			zeroed: map[Key]*Sum{
-				"existing-key": {count: 5},
+				"existing-key": newTestSum(5),
 			},
 			key:                "existing-key",
 			attributes:         pcommon.NewMap(),
@@ -444,8 +465,8 @@ func TestSumMetrics_GetOrCreate(t *testing.T) {
 		{
 			name: "sum reach cardinality limit and create the overflow metric",
 			metrics: map[Key]*Sum{
-				"key-1": {count: 5},
-				"key-2": {count: 6},
+				"key-1": newTestSum(5),
+				"key-2": newTestSum(6),
 			},
 			key: "key-3",
 			attributes: func() pcommon.Map {
@@ -461,9 +482,9 @@ func TestSumMetrics_GetOrCreate(t *testing.T) {
 		{
 			name: "sum reach cardinality limit and return the existing overflow metric",
 			metrics: map[Key]*Sum{
-				"key-1":                {count: 5},
-				"key-2":                {count: 6},
-				"otel.metric.overflow": {count: 1},
+				"key-1":                newTestSum(5),
+				"key-2":                newTestSum(6),
+				"otel.metric.overflow": newTestSum(1),
 			},
 			key: "key-3",
 			attributes: func() pcommon.Map {
@@ -506,9 +527,9 @@ func TestSumMetrics_GetOrCreate(t *testing.T) {
 				}
 				assert.Contains(t, sm.pending, createdKey)
 				assert.Equal(t, tt.attributes, sum.attributes)
-				assert.Equal(t, uint64(1), sum.count)
+				assert.Equal(t, uint64(1), sum.count.Load())
 			} else {
-				assert.Equal(t, uint64(tt.expectedSumCount), sum.count)
+				assert.Equal(t, uint64(tt.expectedSumCount), sum.count.Load())
 			}
 		})
 	}
@@ -597,15 +618,7 @@ func TestSumMetrics_BuildMetrics(t *testing.T) {
 		{
 			name: "Build metrics with one sum",
 			metrics: map[Key]*Sum{
-				"key1": {
-					count: 5,
-					attributes: func() pcommon.Map {
-						m := pcommon.NewMap()
-						m.PutStr("attr1", "value1")
-						return m
-					}(),
-					exemplars: pmetric.NewExemplarSlice(),
-				},
+				"key1": newTestSumWithAttrs(5, "attr1", "value1"),
 			},
 			temporality:   pmetric.AggregationTemporalityCumulative,
 			expectedCount: 1,
@@ -614,24 +627,8 @@ func TestSumMetrics_BuildMetrics(t *testing.T) {
 		{
 			name: "Build metrics with multiple sums",
 			metrics: map[Key]*Sum{
-				"key1": {
-					count: 5,
-					attributes: func() pcommon.Map {
-						m := pcommon.NewMap()
-						m.PutStr("attr1", "value1")
-						return m
-					}(),
-					exemplars: pmetric.NewExemplarSlice(),
-				},
-				"key2": {
-					count: 10,
-					attributes: func() pcommon.Map {
-						m := pcommon.NewMap()
-						m.PutStr("attr2", "value2")
-						return m
-					}(),
-					exemplars: pmetric.NewExemplarSlice(),
-				},
+				"key1": newTestSumWithAttrs(5, "attr1", "value1"),
+				"key2": newTestSumWithAttrs(10, "attr2", "value2"),
 			},
 			temporality:   pmetric.AggregationTemporalityDelta,
 			expectedCount: 2,

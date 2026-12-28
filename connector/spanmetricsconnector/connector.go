@@ -8,6 +8,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gobwas/glob"
@@ -68,9 +69,10 @@ func (d dimensionList) empty() bool {
 }
 
 type connectorImp struct {
-	lock   sync.Mutex
-	logger *zap.Logger
-	config Config
+	lock    connectorLock
+	cacheMu sync.Mutex
+	logger  *zap.Logger
+	config  Config
 
 	metricsConsumer consumer.Metrics
 
@@ -81,7 +83,8 @@ type connectorImp struct {
 
 	resourceMetricsKeyAttributes map[string]struct{}
 
-	keyBuf *bytes.Buffer
+	keyBuf     *bytes.Buffer
+	keyBufPool sync.Pool
 
 	clock   clockwork.Clock
 	ticker  clockwork.Ticker
@@ -120,7 +123,8 @@ type resourceMetrics struct {
 	events             *metrics.SumMetrics
 	attributes         pcommon.Map
 	// lastSeen captures when the last data points for this resource were recorded.
-	lastSeen time.Time
+	lastSeen     time.Time
+	lastSeenNano atomic.Int64
 }
 
 func newDimensions(cfgDims []Dimension) (dimensionList, error) {
@@ -195,7 +199,12 @@ func newConnector(logger *zap.Logger, config component.Config, clock clockwork.C
 		resourceMetrics:              resourceMetricsCache,
 		resourceMetricsKeyAttributes: resourceMetricsKeyAttributes,
 		dimensions:                   dimensions,
-		keyBuf:                       bytes.NewBuffer(make([]byte, 0, 1024)),
+		keyBuf: bytes.NewBuffer(make([]byte, 0, 1024)),
+		keyBufPool: sync.Pool{
+			New: func() any {
+				return bytes.NewBuffer(make([]byte, 0, 1024))
+			},
+		},
 		lastDeltaTimestamps:          lastDeltaTimestamps,
 		clock:                        clock,
 		ticker:                       clock.NewTicker(cfg.MetricsFlushInterval),
@@ -307,9 +316,17 @@ func (*connectorImp) Capabilities() consumer.Capabilities {
 // ConsumeTraces implements the consumer.Traces interface.
 // It aggregates the trace data to generate metrics.
 func (p *connectorImp) ConsumeTraces(_ context.Context, traces ptrace.Traces) error {
-	p.lock.Lock()
-	p.aggregateMetrics(traces)
-	p.lock.Unlock()
+	if !concurrentConnectorMode || (!p.config.Histogram.Disable && p.config.Histogram.Exponential.HasValue()) {
+		p.lock.Lock()
+		p.aggregateMetrics(traces, p.keyBuf)
+		p.lock.Unlock()
+		return nil
+	}
+	p.lock.RLock()
+	buf := p.keyBufPool.Get().(*bytes.Buffer)
+	p.aggregateMetrics(traces, buf)
+	p.keyBufPool.Put(buf)
+	p.lock.RUnlock()
 	return nil
 }
 
@@ -444,7 +461,13 @@ func (p *connectorImp) resetState() {
 
 			// If metrics expiration is configured, remove metrics that haven't been seen for longer than the expiration period.
 			if p.config.MetricsExpiration > 0 {
-				if now.Sub(m.lastSeen) >= p.config.MetricsExpiration {
+				ls := m.lastSeen
+				if concurrentConnectorMode {
+					if ns := m.lastSeenNano.Load(); ns != 0 {
+						ls = time.Unix(0, ns)
+					}
+				}
+				if now.Sub(ls) >= p.config.MetricsExpiration {
 					p.resourceMetrics.Remove(k)
 				}
 			}
@@ -458,7 +481,7 @@ func (p *connectorImp) resetState() {
 // Each metric is identified by a key that is built from the service name
 // and span metadata such as name, kind, status_code and any additional
 // dimensions the user has configured.
-func (p *connectorImp) aggregateMetrics(traces ptrace.Traces) {
+func (p *connectorImp) aggregateMetrics(traces ptrace.Traces, keyBuf *bytes.Buffer) {
 	startTimestamp := pcommon.NewTimestampFromTime(p.clock.Now())
 	lastSeen := p.clock.Now()
 
@@ -502,7 +525,7 @@ func (p *connectorImp) aggregateMetrics(traces ptrace.Traces) {
 				}
 
 				adjustedCount, isAdjusted := metrics.GetStochasticAdjustedCountWithCache(&span, &adjustedCountCache)
-				key := p.buildKey(serviceName, span, p.dimensions, p.callsDimensions, resourceAttr, nil, isAdjusted)
+				key := p.buildKeyWithBuf(keyBuf, serviceName, span, p.dimensions, p.callsDimensions, resourceAttr, nil, isAdjusted)
 				attributesFun := func() pcommon.Map {
 					return p.buildAttributes(serviceName, span, resourceAttr, nil, p.dimensions, p.callsDimensions, ils.Scope(), isAdjusted)
 				}
@@ -521,7 +544,7 @@ func (p *connectorImp) aggregateMetrics(traces ptrace.Traces) {
 					durationKey := key
 					durationAttributesFun := attributesFun
 					if !p.callsDimensions.empty() || !p.durationDimensions.empty() {
-						durationKey = p.buildKey(serviceName, span, p.dimensions, p.durationDimensions, resourceAttr, nil, isAdjusted)
+						durationKey = p.buildKeyWithBuf(keyBuf, serviceName, span, p.dimensions, p.durationDimensions, resourceAttr, nil, isAdjusted)
 						durationAttributesFun = func() pcommon.Map {
 							return p.buildAttributes(serviceName, span, resourceAttr, nil, p.dimensions, p.durationDimensions, ils.Scope(), isAdjusted)
 						}
@@ -538,7 +561,7 @@ func (p *connectorImp) aggregateMetrics(traces ptrace.Traces) {
 				if p.selfTime && selfTimeHistograms != nil {
 					if selfTimeNS, ok := selfTimeBySpanID[span.SpanID()]; ok {
 						selfTime := float64(selfTimeNS) / float64(unitDivider)
-						selfTimeKey := p.buildKey(serviceName, span, p.dimensions, p.durationDimensions, resourceAttr, nil, isAdjusted)
+						selfTimeKey := p.buildKeyWithBuf(keyBuf, serviceName, span, p.dimensions, p.durationDimensions, resourceAttr, nil, isAdjusted)
 						attributesFun = func() pcommon.Map {
 							return p.buildAttributes(serviceName, span, resourceAttr, nil, p.dimensions, p.durationDimensions, ils.Scope(), isAdjusted)
 						}
@@ -555,7 +578,7 @@ func (p *connectorImp) aggregateMetrics(traces ptrace.Traces) {
 					for l := 0; l < span.Events().Len(); l++ {
 						event := span.Events().At(l)
 						eventAttrs := event.Attributes()
-						eKey := p.buildKey(serviceName, span, p.dimensions, p.eDimensions, resourceAttr, &eventAttrs, isAdjusted)
+						eKey := p.buildKeyWithBuf(keyBuf, serviceName, span, p.dimensions, p.eDimensions, resourceAttr, &eventAttrs, isAdjusted)
 						attributesFun = func() pcommon.Map {
 							ea := event.Attributes()
 							return p.buildAttributes(serviceName, span, resourceAttr, &ea, p.dimensions, p.eDimensions, ils.Scope(), isAdjusted)
@@ -601,21 +624,46 @@ func (p *connectorImp) createResourceKey(attr pcommon.Map) resourceKey {
 
 func (p *connectorImp) getOrCreateResourceMetrics(attr pcommon.Map) *resourceMetrics {
 	key := p.createResourceKey(attr)
+	if concurrentConnectorMode {
+		p.cacheMu.Lock()
+	}
 	v, ok := p.resourceMetrics.Get(key)
 	if !ok {
+		trackLastSeen := p.config.SeriesExpiration > 0
+		histograms := initHistogramMetrics(p.config)
+		selfTimeHistograms := initSelfTimeHistogramMetrics(p.config)
+		sums := metrics.NewSumMetrics(p.config.Exemplars.MaxPerDataPoint, p.config.AggregationCardinalityLimit)
+		events := metrics.NewSumMetrics(p.config.Exemplars.MaxPerDataPoint, p.config.AggregationCardinalityLimit)
+		if trackLastSeen {
+			sums.SetTrackLastSeen(true)
+			events.SetTrackLastSeen(true)
+			if t, ok := histograms.(interface{ SetTrackLastSeen(bool) }); ok {
+				t.SetTrackLastSeen(true)
+			}
+			if t, ok := selfTimeHistograms.(interface{ SetTrackLastSeen(bool) }); ok {
+				t.SetTrackLastSeen(true)
+			}
+		}
 		v = &resourceMetrics{
-			histograms:         initHistogramMetrics(p.config),
-			selfTimeHistograms: initSelfTimeHistogramMetrics(p.config),
-			sums:               metrics.NewSumMetrics(p.config.Exemplars.MaxPerDataPoint, p.config.AggregationCardinalityLimit),
-			events:             metrics.NewSumMetrics(p.config.Exemplars.MaxPerDataPoint, p.config.AggregationCardinalityLimit),
+			histograms:         histograms,
+			selfTimeHistograms: selfTimeHistograms,
+			sums:               sums,
+			events:             events,
 			attributes:         attr,
 		}
 		p.resourceMetrics.Add(key, v)
 	}
+	if concurrentConnectorMode {
+		p.cacheMu.Unlock()
+	}
 
 	// If expiration is enabled, track the last seen time.
 	if p.config.MetricsExpiration > 0 {
-		v.lastSeen = p.clock.Now()
+		if concurrentConnectorMode {
+			v.lastSeenNano.Store(p.clock.Now().UnixNano())
+		} else {
+			v.lastSeen = p.clock.Now()
+		}
 	}
 
 	return v
@@ -801,43 +849,47 @@ func concatDimensionValue(dest *bytes.Buffer, value string, prefixSep bool) {
 //
 // The metric key is a simple concatenation of dimension values, delimited by a null character.
 func (p *connectorImp) buildKey(serviceName string, span ptrace.Span, dimensions, optionalDims dimensionList, resourceAttrs pcommon.Map, eventAttrs *pcommon.Map, isAdjusted bool) metrics.Key {
-	p.keyBuf.Reset()
+	return p.buildKeyWithBuf(p.keyBuf, serviceName, span, dimensions, optionalDims, resourceAttrs, eventAttrs, isAdjusted)
+}
+
+func (p *connectorImp) buildKeyWithBuf(keyBuf *bytes.Buffer, serviceName string, span ptrace.Span, dimensions, optionalDims dimensionList, resourceAttrs pcommon.Map, eventAttrs *pcommon.Map, isAdjusted bool) metrics.Key {
+	keyBuf.Reset()
 
 	if !slices.Contains(p.config.ExcludeDimensions, serviceNameKey) {
-		concatDimensionValue(p.keyBuf, serviceName, false)
+		concatDimensionValue(keyBuf, serviceName, false)
 	}
 	if !slices.Contains(p.config.ExcludeDimensions, spanNameKey) {
-		concatDimensionValue(p.keyBuf, span.Name(), true)
+		concatDimensionValue(keyBuf, span.Name(), true)
 	}
 	if !slices.Contains(p.config.ExcludeDimensions, spanKindKey) {
-		concatDimensionValue(p.keyBuf, traceutil.SpanKindStr(span.Kind()), true)
+		concatDimensionValue(keyBuf, traceutil.SpanKindStr(span.Kind()), true)
 	}
 	if metadata.SpanmetricsStatusCodeConventionUseOtelPrefixFeatureGate.IsEnabled() {
 		if !slices.Contains(p.config.ExcludeDimensions, otelStatusCodeKey) {
-			concatDimensionValue(p.keyBuf, traceutil.StatusCodeStr(span.Status().Code()), true)
+			concatDimensionValue(keyBuf, traceutil.StatusCodeStr(span.Status().Code()), true)
 		}
 	} else {
 		if !slices.Contains(p.config.ExcludeDimensions, statusCodeKey) {
-			concatDimensionValue(p.keyBuf, traceutil.StatusCodeStr(span.Status().Code()), true)
+			concatDimensionValue(keyBuf, traceutil.StatusCodeStr(span.Status().Code()), true)
 		}
 	}
 
 	matchDimensions(dimensions, span, resourceAttrs, eventAttrs, func(n string, v pcommon.Value) {
-		concatDimensionValue(p.keyBuf, n+":"+v.AsString(), true)
+		concatDimensionValue(keyBuf, n+":"+v.AsString(), true)
 	})
 	matchDimensions(optionalDims, span, resourceAttrs, eventAttrs, func(n string, v pcommon.Value) {
-		concatDimensionValue(p.keyBuf, n+":"+v.AsString(), true)
+		concatDimensionValue(keyBuf, n+":"+v.AsString(), true)
 	})
 
 	if p.config.EnableMetricsSamplingMethod {
 		if isAdjusted {
-			concatDimensionValue(p.keyBuf, "extrapolated", true)
+			concatDimensionValue(keyBuf, "extrapolated", true)
 		} else {
-			concatDimensionValue(p.keyBuf, "counted", true)
+			concatDimensionValue(keyBuf, "counted", true)
 		}
 	}
 
-	return metrics.Key(p.keyBuf.String())
+	return metrics.Key(keyBuf.String())
 }
 
 // buildMetricName builds the namespace prefix for the metric name.
